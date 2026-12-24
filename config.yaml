@@ -1,0 +1,783 @@
+# Константы сетей и логика детекторов. Всё, что зависит от окружения (RPC, ключи, список сетей) — в .env.
+
+storage:
+  events_ttl_hours: 48          # raw events хранятся столько часов
+  bucket_seconds: 300           # ширина бакета агрегации
+  rollup_interval_sec: 60       # как часто events сворачиваются в бакеты
+
+rpc:
+  retries: 2                    # повторов при транзиентном отказе (провайдер отвечает не с первого раза)
+  retry_backoff_sec: 0.5
+  timeout_sec: 20
+  unhealthy_after_errors: 3     # подряд ошибок (429 / таймаут / обрыв) → endpoint помечается unhealthy
+  unhealthy_minutes: 5          # на сколько минут
+  ws_reconcile_blocks: 100      # при websocket-логах: контрольный getLogs раз в N блоков
+  stats_log_interval_sec: 600   # счётчики запросов по (сеть, endpoint, метод) в лог раз в 10 минут
+
+etherscan:
+  base_url: https://api.etherscan.io/v2/api
+  rps: 4                        # free tier: 5 запросов/с, берём с запасом
+
+alerts:
+  cooldown_sec: 1800            # алерт по ключу (chain, contract, signal) не чаще раза в 30 минут
+  suppress_cooldown_sec: 900    # карантин ключа, отвергнутого при обогащении (EOA, рутина ERC-20, коллекция без вторички)
+  # Повтор по тому же ключу приходит раньше обычного cooldown и помечается «повтор ×N» в заголовке:
+  # продолжение массовой активности важнее одной точки в полчаса. Счёт повторов — по истории в БД,
+  # поэтому переживает перезапуск.
+  repeat_cooldown_sec: 300
+  repeat_window_sec: 86400      # повтор — это ключ, срабатывавший за последние сутки; за них же считается ×N
+  stale_after_sec: 3600         # после долгого простоя не слать алерты по бакетам старше часа (в replay не действует)
+  tx_links: 3                   # сколько tx-ссылок в алерте
+  max_attempts: 5               # попыток доставки в канал (не считая ожиданий по 429)
+  telegram_min_interval_sec: 1.0
+  discord_min_interval_sec: 2.0 # лимит Discord: 30 запросов/мин на webhook
+  # У S14 повтор и есть смысл сообщения: «зашёл второй кошелёк», «уже пятый». Общий получасовой cooldown съел бы
+  # ровно то, за чем сигнал нужен, поэтому здесь он снят — от дублей защищает сам детектор: он молчит, пока
+  # число кошельков не выросло.
+  cooldown_overrides:
+    watchlist_cluster: 0
+    # identical_deposits считает скользящее окно в час: одна волна депозитов держится выше порога, пока не выйдет
+    # из окна, и с обычным «повтором» раз в 5 минут приходила бы до 12 раз. Cooldown равен окну (window_sec), так
+    # что повтор значит: за новый час набралось ещё 300.
+    identical_deposits: 3600
+    # S15 сообщает о росте волны (50 → 100 → 200 майнеров), и это может случиться за минуты: на QNTM от 50 до 100
+    # прошло 13 минут. Дубли гасит сам детектор — он молчит, пока майнеров не стало вдвое больше.
+    inscriptions: 0
+  # Повтор не шлёт новое сообщение, а обновляет числа в прежней карточке Discord:
+  # за 10 дней 286 сообщений о минте были про 65 коллекций. Обновление уведомления не присылает, поэтому новость
+  # уходит новым сообщением: минт дошёл до detectors.token_mint.almost_out_pct, газ вырос в пять раз или с прошлого
+  # алерта прошло больше revive_after_sec. Остальные сигналы всегда шлют новое: у S14 повтор — это новый кошелёк.
+  # Пустой список — каждое сообщение новое, как раньше. Telegram карточек не обновляет.
+  live_cards:
+    signals: [mint_erc721, gas_spike]
+    revive_after_sec: 21600     # 6 часов
+  # Пуш на телефоне показывает только текст сообщения Discord, карточку — нет. Новое сообщение уходит со строкой текста,
+  # и через столько секунд она убирается: пуш её уже показал, а всё из неё стоит в карточке.
+  # Пуш пришёл пустым — увеличить; null — строка остаётся над карточкой.
+  push_text_sec: 10
+  discord_colors:               # цвет карточки по сигналу
+    contract_activity: 0x3498DB
+    mint_erc20: 0x2ECC71
+    mint_erc721: 0x9B59B6
+    new_pool: 0xE67E22
+    liquidity_removal: 0xE74C3C
+    liquidations: 0xC0392B
+    flash_loan: 0x8E44AD
+    gas_spike: 0x7F8C8D
+    admin_upgraded: 0x16A085
+    admin_ownership: 0x16A085
+    admin_paused: 0x16A085
+    approval_spike: 0xF1C40F
+    watchlist_first_touch: 0x1ABC9C
+    watchlist_cluster: 0x11806A
+    fresh_wallet_cluster: 0xD35400
+    dormant_wallet: 0x34495E
+    identical_deposits: 0x27AE60
+    inscriptions: 0xE91E63
+    test_alert: 0x95A5A6
+
+opensea:
+  floor_ttl_sec: 600            # floor и объём спрашиваются не чаще раза в 10 минут на коллекцию, профиль — раза в час
+
+# Алерты по NFT-коллекциям без вторичного рынка. Замер за 25 ч на robinhood:
+# 235 сообщений mint_erc721 про 91 коллекцию, торговались на 0.1 ETH и больше только 20. Алерт проходит при объёме
+# OpenSea за сутки от min_volume_eth или от min_volume_usd. До 2026-12-24 смотрелся объём за всё время, и за неделю
+# 11 алертов из 40 прошли на продажах прошлых лет: старые коллекции кто-то добирал бесплатно. Цена ETH — фид Chainlink
+# из assets сети eth, один запрос раз в 5 минут и только при объёме между 0 и порогом в ETH. OpenSea ещё не знает
+# коллекцию — алерт ждёт (тоже 2026-12-24: из 20 таких за три месяца ни одна не набрала 0.3 ETH); не ответила — уходит.
+# Отброшенное видно на странице во вкладке «Отброшенные»; отказ перепроверяется через alerts.suppress_cooldown_sec,
+# пока минт идёт, а потом коллекцию ищет detectors.missed_mints. gas_spike не фильтруется.
+nft_volume_filter:
+  enabled: true
+  min_volume_eth: 0.1
+  min_volume_usd: 200
+  # Платный минт тоже нужен с объёмом: дошёл Frog Riders (eth) — платный, но по
+  # 0.00001 ETH за штуку и с объёмом 0. Цена компромисса известна: при true за 25 ч проходили GLRTCH Genesis (13.6 ETH
+  # через 7 ч) и BoyMeetsHood (12.4 ETH), у которых в момент алерта объёма ещё не было; теперь они дошли бы, только
+  # когда объём появится, пока минт идёт.
+  paid_mint_passes: false
+  # Смарт-мани (S14) — с 2026-12-11.
+  # За 07–11.12 из 26 сообщений S14 прошли бы 2, у 21 объём был 0 (почти все — минты на robinhood). Пока ETH
+  # дешевле $2000, порог в $200 выше 0.1 ETH, и действует ровно 0.1 ETH. Отвергнутую коллекцию S14 не предлагает,
+  # пока длится карантин, а потом проверяет объём снова.
+  signals: [mint_erc721, contract_activity, watchlist_cluster]
+
+# DexScreener: ссылка, капитализация и объём за сутки для токена в алерте.
+# Ключ не нужен, лимит API — 300 запросов в минуту; у нас это один запрос на токен раз в ttl.
+dexscreener:
+  ttl_sec: 600
+
+# Страница монитора: лента, глушение контрактов, повторы, отброшенные, лог и состояние.
+# Только этот ПК (127.0.0.1), без пароля. Выключить на один запуск: uv run python -m monitor run --no-web
+web:
+  enabled: true
+  port: 8766
+  open_browser: true        # открыть страницу при старте
+  # Ссылка «🔇 Заглушить» в сообщениях. Выключена 2026-12-22: монитор на сервере, ссылка ведёт на его 127.0.0.1 и
+  # открывается только через ssh-туннель. Заглушить контракт по-прежнему можно на самой странице.
+  mute_links: false
+  log_lines: 1000           # сколько строк лога держит страница
+  drops_retention_days: 7   # сколько хранить журнал отброшенных
+
+baseline:
+  min_buckets: 12               # rolling: минимум закрытых бакетов истории, иначе детектор молчит
+  min_weeks: 3                  # hour_of_week: минимум недель истории
+  noise_floor: 200              # baseline mean выше → «шумный» контракт → z_noisy
+  std_floor: 1.0                # нижняя граница std, защита от z = inf при std ~ 0
+
+detectors:
+  contract_activity:
+    # Выключен: уведомления этого сигнала не нужны. Код и настройки на месте,
+    # включить обратно — enabled: true. Вместе с ним из фильтра eth_getLogs уходят его темы (Approval, Swap_v2/v3,
+    # Sync, Deposit/Withdrawal, Mint_v2/Burn_v2) — по боевой базе 13% логов eth и 21% robinhood за час. Включённым
+    # сигналам хватает Transfer (минты, S13, S14) и тем Aave и админских событий на eth; разбор gas_spike берёт логи
+    # из чеков. fresh_wallet_cluster считается по бакетам этого детектора и без него не подключается.
+    enabled: false
+    z: 3
+    z_noisy: 5
+    min_unique: 30
+    # Доля бакета, выше которой активность считается рутиной ERC-20, а не работой с контрактом:
+    # transfer/transferFrom/approve на block path, события Transfer/Approval на logs path. 1.01 отключает правило.
+    max_routine_share: 0.9
+    # Какие события считаются «активностью» на logs path (имена из monitor/topics.py). Это же — фильтр eth_getLogs.
+    activity_topics: [Transfer, Approval, Swap_v2, Swap_v3, Deposit, Withdrawal, Mint_v2, Burn_v2, Sync]
+  identical_deposits:
+    # Оплата по одной цене: столько-то кошельков прислали на адрес ровно цену или её кратное — 1 USDC за штуку,
+    # 5 USDC за пять. Запросов не тратит — считается по уже собранным логам Transfer и транзакциям block path.
+    enabled: true
+    # 300 депозитов за 60 минут (было 40 за 15). Cooldown сигнала равен окну —
+    # см. alerts.cooldown_overrides. Депозит с 2026-12-11 — транзакция, а не лог (см. ниже). Запрос к базе раз в
+    # минуту: на eth ~1 с за окно в час.
+    window_sec: 3600            # окно, за которое ищется совпадение
+    min_deposits: 300           # сколько депозитов по цене и её кратным должно набраться
+    min_senders: 20             # и с какого числа разных адресов, иначе это один бот, а не согласованность
+    # Ловить оплату по прайсу, а не любые совпавшие суммы. 8 из 10 алертов за
+    # 07–11.12 дал 0x2441…1fc7: каждая его транзакция сводила 100 переводов USDC с 50–86 кошельков одного владельца,
+    # сумм в притоке — сотни, самая частая — 12–20% притока. Поэтому депозит — транзакция с одним переводом на
+    # адрес: сборки не считаются вовсе. Группа — цена (одна из трёх самых частых сумм) и её кратные до
+    # max_multiple: кто-то берёт одну штуку, кто-то пять. Общий делитель не выдумывается — иначе 0.1, 0.25 и 0.5 ETH
+    # стали бы кратными «цены» 0.05.
+    max_multiple: 10            # 1 — только одинаковые суммы, как до 12-11
+    # Группа должна быть почти всем притоком этого токена на адрес: у 0x2441 и горячих кошельков одинаковая сумма —
+    # мода разнородного потока (12–20% и 1–3%). null — без доли.
+    min_share: 0.8
+    # Цену назначают люди, и она круглая: 1 USDC, 9.5 USDT, 0.0007 ETH. Фермы пересылают на сборщик остаток после
+    # газа — 0.00098769, 0.00499777 ETH, — он круглым не бывает: 5–6 значащих цифр. null — без проверки.
+    max_unit_digits: 4
+    # Оплату минта NFT ведёт mint_erc721 с фильтром объёма OpenSea; S13 повторил бы тот же минт без фильтра
+    # (SeaDrop и минтеры коллекций по 0.0007–0.02 ETH). Группа, где больше половины транзакций минтили NFT, молчит.
+    # Минт ERC-20 за депозит остаётся: его, кроме S13, никто не ловит.
+    skip_nft_mints: true
+    # Отсекает пыль: на Robinhood был контракт, получивший 120 переводов по одной единице USDG, то есть по
+    # одной миллионной доллара. Токен без цены в assets не отбрасывается, а помечается «сумма не оценена».
+    # Нативный ETH оценивается по фиду WETH сети (с 2026-12-07; до этого натив не оценивался, и за 14 дней дошли
+    # пять групп дешевле $0.9, вплоть до 361 перевода по 0.000002 ETH).
+    min_amount_usd: 0.9
+    max_groups: 5               # больше пяти адресов за тик — уже не сигнал, а фон
+    # Уведомление, только если депонируют ETH или стейблкоин. eth — weth и
+    # eth_wrappers сети и нативная монета, если это ETH; stable — assets с stable: true. Класс — по адресу, не по
+    # символу: за неделю боевой базы приходили «ꓴS឴឴DT» и «U឵S឵DG», подделки под стейблы. По той неделе из 211
+    # сообщений осталось бы 157: ушли VIRTUE, токенизированные акции Robinhood (NVDA, GME, DJT), мемы и подделки.
+    # Новый стейбл сети — запись в её assets со stable: true. Убрать строку — снова любые токены.
+    tokens: [eth, stable]
+    # Горячие кошельки бирж и сервисов. За 14 дней 184 из 196 алертов eth дали
+    # девять получателей с nonce от 59 тыс. до 10.5 млн: туда сметают депозитные адреса, и «одинаковая сумма» —
+    # мода огромного разнородного притока (0x690c…91cc: 37 тыс. разных сумм за 2 ч) или возврат остатка после газа
+    # (0x3007…79e7: ~3 700 переводов в час ровно по 0.00045628 ETH). У остальных получателей nonce 18–2 719 или это
+    # контракты. Получатель, сам отправивший от порога транзакций, отбрасывается при обогащении — видно во вкладке
+    # «Отброшенные». Вердикт кэшируется в wallets_meta: nonce только растёт, так что это один eth_getTransactionCount
+    # на кошелёк. null — выключено.
+    max_recipient_nonce: 10000
+  token_mint:
+    enabled: true
+    # mint_erc20 Выключен: у взаимозаменяемого токена минт — это выпуск или
+    # оборачивание. На Robinhood WETH давал 120 «минтеров» за бакет, и это его нормальная работа, а не событие.
+    # Вернуть — дописать mint_erc20 в список. NFT-коллекции остаются: их минт это раздача или продажа.
+    signals: [mint_erc721]
+    z: 3
+    z_noisy: 5
+    min_unique_minters: 20
+    erc721_sample_txs: 10
+    # Прогресс минта NFT: «первая засечка» или «уже было», сколько заминчено
+    # из скольких и прирост с первой и прошлой засечки. Засечки не сбрасываются никогда. Стоит два eth_call
+    # на алерт (счёт и лимит: владельцы меняют его по ходу минта) и до пяти, пока не найдены методы.
+    progress: true
+    # С какой доли минт «почти разобрали»: карточка коллекции тогда не обновляется
+    # на месте, а приходит новым сообщением — у обновления нет уведомления (alerts.live_cards).
+    almost_out_pct: 90
+  missed_mints:
+    # Минты, которые разобрали раньше, чем пошли торги: в момент всплеска объёма не
+    # было, алерт отвергнут, и больше о коллекции никто не спросит. За декабрь из 47 коллекций, набравших 1 ETH, так
+    # пропали 7, в том числе Bugz (58.6 ETH). Раз в 10 минут берётся топ OpenSea по объёму за сутки, один запрос на сеть;
+    # коллекция, о которой ещё не писали и которую за 48 часов минтили от 20 кошельков, приходит обычным mint_erc721.
+    enabled: true
+    # 0.3 ETH за сутки: на неделе 16–23.12 при 0.1 добавились бы ещё 10 сообщений, из них 4 — про коллекции, где дальше
+    # торговали меньше чем на 0.1 ETH.
+    min_volume_eth: 0.3
+    # Сколько кошельков минтили в лучшие пять минут. Отсекает старые коллекции, где минт капает месяцами: у WIRED,
+    # QUOTRONS и BLOOP (Ink) 2–6, у настоящих минтов той же недели — от 8.
+    min_peak_minters: 7
+  new_pool:
+    # Выключен: запуски микрокапов идут потоком, и при любом пороге размера
+    # это в основном одноразовые токены (свежий кошелёк, весь LP у деплоера). Включить — enabled: true,
+    # осмысленный порог тогда не 5 ETH, а десятки.
+    enabled: false
+    min_liquidity_eth: 5
+    mint_wait_blocks: 50
+
+  # --- этап 2 ---
+  liquidity_removal:
+    enabled: false
+    min_removed_share: 0.3      # доля резервов, снятая за один блок
+    min_removed_eth: 1.0        # порог шума: полных снятий из мёртвых пар десятки в час
+  approval_spike:
+    enabled: false
+    z: 3
+    z_noisy: 5
+    min_unique_owners: 20       # уникальных owner на одного spender за бакет
+  watchlist_first_touch:
+    # Выключен: его сообщения повторял watchlist_cluster — на боевых данных
+    # 21 из 24 пришли парой в ту же минуту, оставшиеся три были про WETH и USDG. Включить — enabled: true.
+    enabled: false
+    max_alerts_per_batch: 3     # первые часы после импорта «первым» будет каждое касание: не заливаем канал
+  watchlist_cluster:
+    # «Сколько наших кошельков уже здесь». Один кошелёк — не сигнал, сообщение
+    # приходит, когда в контракт за окно зашли двое и больше, и дальше — на каждый новый кошелёк. Те же кошельки,
+    # продолжающие торговать контрактом, повторов не дают. Перевод между нашими кошельками и вызов маркетплейса
+    # (проект — купленный токен, а не Seaport) заходом не считаются.
+    enabled: true
+    window_sec: 3600            # кошелёк считается «зашедшим», если касался контракта за этот час
+    min_wallets: 2
+    renotify_after_sec: 86400   # кого уже называли по контракту, сутки не повторяем; новый кошелёк — сразу
+    max_alerts_per_tick: 5      # свежий watchlist из сотен адресов не должен залить канал за один тик
+    progress: true              # прогресс минта, если контракт — NFT; счёт общий с mint_erc721
+    # Кошелёк идёт в счёт и в сообщение,
+    # только если за окно заминтил, купил или продал NFT этой коллекции (покупка и продажа — с оплатой). Торговля
+    # ERC-20, переводы NFT без оплаты и вызовы контракта без движения предметов не считаются. По неделе боевой базы
+    # (13–20.09) из 129 сообщений 93 были без единого действия с NFT и 12 — только про переводы. Только минты —
+    # [minted]; все касания, как раньше, — убрать строку. Есть ещё received и sent — переводы без оплаты.
+    count_actions: [minted, bought, sold]
+  fresh_wallet_cluster:
+    # Нужны ingest=block и включённый contract_activity (считается по tx.from в его бакетах) и заметный расход RPC:
+    # nonce по каждому отправителю.
+    # На ETH ingest съедает ~17k запросов в сутки из 20k, поэтому по умолчанию выключен — включать осознанно,
+    # ориентируясь на «~N/сутки» в логе счётчиков.
+    enabled: false
+    min_wallets: 8              # свежих кошельков на контракт за бакет
+    max_nonce: 3
+    max_age_hours: 24
+    max_checked_wallets: 20     # потолок проверок на один алерт (nonce + возраст)
+    nonce_ttl_sec: 600          # сколько верить закэшированному nonce свежего кошелька
+    max_checks_per_window: 40   # потолок запросов nonce за окно
+    window_sec: 300
+    same_funder_min: 3          # сколько кошельков от одного источника, чтобы поднять флаг
+  dormant_wallet:
+    enabled: false              # запрос на каждый проверяемый кошелёк: включать осознанно, нужен ETHERSCAN_API_KEY
+    dormant_days: 365
+    min_balance_eth: 10
+    max_checks_per_batch: 5     # потолок проверяемых кошельков на батч событий
+    recheck_hours: 24
+
+  # --- этап 3 ---
+  liquidations:
+    enabled: true               # работает только на сетях с заполненным aave_pools
+    z: 3
+    z_noisy: 5
+    min_count: 3                # ликвидаций за бакет
+  flash_loan:
+    # Выключен: уведомления этого сигнала не нужны. Код и настройки на месте,
+    # включить обратно — enabled: true. Вместе с ним из фильтра eth_getLogs уходит тема FlashLoan Aave.
+    enabled: false
+    min_amount_usd: 1000000
+    price_ttl_sec: 300          # как долго живёт цена из Chainlink
+  gas_spike:
+    enabled: true
+    # baseFee головы к медиане за окно. Оставлено x2 после замера по суткам
+    # истории: на eth (газ ~0.1 gwei) x1.25 дал бы ~93 сообщения в сутки, x2 — ~37, x3 — ~17; на robinhood
+    # газ лежит на дне и прыгает сразу в разы (~2–3 в сутки при любом пороге), на arc baseFee прибит к 20 gwei.
+    ratio: 2
+    window_sec: 3600
+    min_samples: 20             # без такой истории baseFee детектор молчит
+    # Разбор, кто съел газ: чеки блоков за окно до спайка → топ контрактов по газу, что делают, что минтят.
+    # Ранжирование по газу, а не по числу транзакций: в спайке x66 на Robinhood в топе по tx были USDG и WETH,
+    # а 44% газа съели два безымянных контракта. Все запросы разбора идут из одного суточного бюджета.
+    causes: true
+    sample_blocks: 15           # сколько блоков окна читать (eth_getBlockReceipts, тяжёлый по CU)
+    lookback_sec: 300           # окно до спайка: на Robinhood baseFee растёт от нагрузки за минуты
+    pause_sec: 0.5              # пауза между чеками: 30 запросов подряд упёрлись в лимит CU/s Alchemy
+    top: 3
+    # Виновник спайка — контракт вне ignore или волна деплоев, съевшие от этой доли газа. Спайк без виновника
+    # не присылается: на eth таких было 60 из 62 за 15 дней, газ рос по всей
+    # сети. Заглушенный виден в «Отброшенных»; если разбор не удался, спайк приходит как раньше.
+    min_culprit_share: 0.10
+    # И виновник — «причина по типу минта»: главный вид активности контракта из
+    # cause_kinds и от min_cause_senders разных отправителей (у волны деплоев — деплоеров). За 07–11.12 ушло 53
+    # спайка, минтом толпы были 4: Quantum Dogs (165 отправителей) и TIDE (125). Остальное: 22 — сбор ETH на один
+    # адрес (0x690c…91cc дважды в день, 7–9 тыс. переводов без событий), 11 — волны деплоев одного адреса
+    # (0x4ce0…98be льёт данные в контракты по 24 КБ), 7 — минты от 1–4 адресов (раздачи NFT, обёртки fwUSDT),
+    # 3 — свопы мемкоина через роутер при газе x25–x48, 6 — прочие вызовы и переводы. Ещё виды: swaps, deploys,
+    # transfers, approve, wrap, no_events, other.
+    # О коллекции, которая уже приходила минт-алертом, газ молчит: с 12.12 так
+    # повторились 9 предметов из 12.
+    cause_kinds: [mint_nft, mint_token]
+    min_cause_senders: 10
+    contract_age: true          # «40 мин» = свежий запуск; бинарный поиск по eth_getCode, ~11 запросов на свежий
+    age_horizon_days: 7         # старше — один запрос и «старше 7 дн» навсегда
+    age_resolution_sec: 300
+    max_requests_per_day: 600   # потолок на разбор за сутки: при исчерпании алерт уходит без причин
+  inscriptions:
+    # S15: майнинг инскрипций — транзакции с текстом data:,{"p":…,"op":"mint","tick":…} в calldata (ethscriptions,
+    # eqc-20). Контракта и логов у них нет, поэтому остальные сигналы такую волну не видят: 2026-12-07 EQC-20 QNTM —
+    # 28 тыс. транзакций самому себе, 1 871 адрес в пиковый час, монитор промолчал. Считается в памяти по calldata
+    # транзакций блока, без запросов к сети; нужен ingest=block (на robinhood и arc не работает).
+    enabled: true
+    window_sec: 3600            # майнеры — разные отправители минтов одного тикера за этот час
+    # На QNTM порог 50 сработал бы в 12:48 UTC, за три часа до конца выпуска
+    # (20 — в 12:29, 100 — в 13:01); вне волны за 43 часа истории таких адресов было не больше двух в час.
+    min_miners: 50
+    growth: 2                   # повтор — когда майнеров стало вдвое больше, чем в прошлом сообщении
+    renotify_after_sec: 86400   # прошлый уровень волны помнится сутки, в том числе после перезапуска
+  admin_events:
+    enabled: true               # молчит, пока в сети не заполнен protocols
+
+chains:
+  eth:
+    chain_id: 1                 # проверяется через eth_chainId на старте
+    name: Ethereum
+    block_time_sec: 12
+    poll_interval_sec: 12       # при 10 с суточный расход выходит впритык к 20k
+    confirmations: 2            # обрабатываем до head - confirmations (защита от реоргов)
+    default_ingest: [block, logs]
+    getlogs_max_blocks: 2000    # стартовый лимит диапазона eth_getLogs; per-endpoint подбирается автоматически
+    max_lag_blocks: 100
+    realtime_only: true         # мониторим только то, что происходит при работающем скрипте
+    catchup_chunk_blocks: 200   # при догонке: блоков на одну транзакцию БД
+    explorer:
+      tx: "https://etherscan.io/tx/{}"
+      address: "https://etherscan.io/address/{}"
+    etherscan_chain_id: 1
+    opensea_chain: ethereum     # идентификатор сети в OpenSea; проверен запросом /api/v2/chains
+    dexscreener_chain: ethereum # проверен запросом 2026-09-13: /token-pairs/v1/ethereum/<WETH> → пары WETH/USDC
+    weth: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"   # источник: канонический WETH9 на mainnet
+    # Обёртки ETH 1:1 кроме weth: по ним S14 видит оплату ставки («куплено 1 шт по 0.33 ETH, продали в бид»).
+    eth_wrappers:
+      - "0x0000000000A39bb272e79075ade125fd351887Ac"   # Blur Pool: ETH под ставки на Blur; name() проверен 2026-09-13
+    baseline:
+      mode: rolling
+    factories:
+      - name: uniswap_v2
+        kind: univ2
+        address: "0x5C69bEe701ef814a2B6a3EDD4B1652CB9cc5aA6f"   # источник: Uniswap docs, v2 factory mainnet
+      - name: sushiswap_v2
+        kind: univ2
+        address: "0xC0AEe478e3658e2610c5F7A4A2E1777cE9e4f2Ac"   # источник: память, TODO verify
+      - name: uniswap_v3
+        kind: univ3
+        address: "0x1F98431c8aD98523631AE4a59f267346ea31F984"   # источник: Uniswap docs, v3 factory mainnet
+
+    # S9/S10: эмитенты LiquidationCall и FlashLoan.
+    aave_pools:
+      # Проверено на данных 2026-09-02: этот адрес эмитит FlashLoan и LiquidationCall в mainnet.
+      - "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"            # Aave v3 Pool; источник: docs.aave.com
+
+    # S12: контракты, у которых смена владельца, апгрейд прокси и пауза интересны сами по себе.
+    protocols:
+      - name: Aave v3 Pool
+        address: "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"   # источник: docs.aave.com, проверен на данных
+
+    # S10: оценка суммы займа в долларах. stable — 1:1, иначе агрегатор Chainlink <asset>/USD.
+    assets:
+      - symbol: WETH
+        address: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"   # источник: etherscan, проверен на данных
+        decimals: 18
+        # Фид проверен 2026-09-02: вернул осмысленную цену ETH при разборе реального флеш-займа.
+        feed: "0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419"      # Chainlink ETH/USD; источник: docs.chain.link
+      - symbol: WBTC
+        address: "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"   # источник: etherscan, TODO verify
+        decimals: 8
+        feed: "0xF4030086522a5bEEa4988F8cA5B36dbC97BeE88c"      # Chainlink BTC/USD; источник: docs.chain.link, TODO verify
+      - symbol: USDC
+        address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"   # источник: etherscan, TODO verify
+        decimals: 6
+        stable: true
+      - symbol: USDT
+        address: "0xdAC17F958D2ee523a2206206994597C13D831ec7"   # источник: etherscan, TODO verify
+        decimals: 6
+        stable: true
+      - symbol: DAI
+        address: "0x6B175474E89094C44Da98b954EedeAC495271d0F"   # источник: etherscan, TODO verify
+        decimals: 18
+        stable: true
+      # Долларовые стейблы для identical_deposits (решение 2026-12-06: депозиты только в ETH и стейблах). Проверены
+      # на сети 2026-12-06: symbol() и decimals() совпали, totalSupply — сотни миллионов и миллиарды, у подделки
+      # такого выпуска не бывает. GHO и crvUSD не внесены: живут внутри DeFi-протоколов; TUSD и USDP — отвязывались.
+      - symbol: USDe
+        address: "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3"   # Ethena; выпуск 4.6 млрд
+        decimals: 18
+        stable: true
+      - symbol: USDS
+        address: "0xdC035D45d973E3EC169d2276DDab16f1e407384F"   # Sky (бывший Maker); выпуск 4.0 млрд
+        decimals: 18
+        stable: true
+      - symbol: PYUSD
+        address: "0x6c3ea9036406852006290770BEdFcAbA0e23A0e8"   # PayPal; выпуск 1.4 млрд
+        decimals: 6
+        stable: true
+      - symbol: FDUSD
+        address: "0xc5f0f7b66764F6ec8C8Dff7BA683102295E16409"   # First Digital; выпуск 158 млн
+        decimals: 18
+        stable: true
+      - symbol: USD1
+        address: "0x8d0D000Ee44948FC98c9B98A4FA4921476f08B0d"   # World Liberty; выпуск 602 млн
+        decimals: 18
+        stable: true
+      - symbol: RLUSD
+        address: "0x8292Bb45bf1Ee4d140127049757C2E0fF06317eD"   # Ripple; выпуск 2.0 млрд
+        decimals: 18
+        stable: true
+      - symbol: USDG
+        address: "0xe343167631d89B6Ffc58B88d6b7fB0228795491D"   # Paxos Global Dollar, тот же, что на Robinhood; 366 млн
+        decimals: 6
+        stable: true
+    # Контракты, чей поток настолько плотный, что отклонение от их же нормы — шум замера, а не событие.
+    # Глушится пара (адрес, сигнал), а не адрес: остановка контракта, смена владельца, флеш-займ и ликвидация
+    # по этим токенам остаются, потому что там адрес токена — это предмет события, а не его источник.
+    # Адреса те же, что в assets выше, пометки об источнике действуют и здесь.
+    ignore:
+      - address: "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2"   # WETH
+        label: "WETH"
+        signals: &noise_signals [contract_activity, mint_erc20, mint_erc721, approval_spike, fresh_wallet_cluster,
+                                 watchlist_cluster]
+        note: "обёртка ETH: адрес есть почти в каждом блоке"
+      - address: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"   # USDC
+        label: "USDC"
+        signals: *noise_signals
+        note: "расчётный стейбл, поток задан рынком"
+      - address: "0xdAC17F958D2ee523a2206206994597C13D831ec7"   # USDT
+        label: "USDT"
+        signals: *noise_signals
+        note: "расчётный стейбл, поток задан рынком"
+      - address: "0x6B175474E89094C44Da98b954EedeAC495271d0F"   # DAI
+        label: "DAI"
+        signals: *noise_signals
+      - address: "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"   # WBTC
+        label: "WBTC"
+        signals: *noise_signals
+      # Ниже — контракты из списка шумных. Адреса взяты не по памяти, а из живого
+      # прогона 2026-09-03: обогащение разрешило их через name()/symbol() на самих алертах.
+      - address: "0x06450dEe7FD2Fb8E39061434BAbCFC05599a6Fb8"   # XEN Crypto (XEN)
+        label: "XEN Crypto"
+        signals: [mint_erc20, contract_activity]
+        note: "минт по дизайну массовый: всплеск минтеров здесь норма"
+      - address: "0xCdF7028ceAB81fA0C6971208e83fa7872994beE5"   # Threshold Network Token (T)
+        label: "Threshold (T)"
+        signals: [contract_activity]
+      # Инфраструктура: биржи, свап-роутеры, мосты. Через них проходит чужой поток, поэтому отклонение от их
+      # нормы говорит о рынке, а не о них самих. Глушится только шумная четвёрка сигналов: остановка контракта,
+      # смена владельца, апгрейд и касание watchlist по этим адресам по-прежнему дойдут.
+      # Адреса: первые три — с метками Etherscan, четвёртый найден в живом прогоне.
+      - address: "0xa9d1e08c7793af67e9d92fe308d5697fb81d3e43"   # Coinbase 10 (депозитный контракт биржи)
+        label: "Coinbase 10"
+        # watchlist_cluster тоже здесь: «наш кошелёк сходил в роутер» не говорит, что он купил — предметом
+        # события является токен, а не роутер. Убрать из списка, если нужны именно депозиты на биржу.
+        signals: &infra_noise [contract_activity, fresh_wallet_cluster, approval_spike, identical_deposits,
+                               watchlist_cluster]
+        note: "82% бакета — просто присланный ETH: так выглядит любой кошелёк биржи"
+      - address: "0xeeeeee9ec4769a09a76a83c7cc42c185676db40c"   # Relay: Depository (мост)
+        label: "Relay Depository"
+        signals: *infra_noise
+        note: "депозит моста: поток задают пользователи других сетей"
+      - address: "0x66a9893cc07d91d95644aedd05d03f95e1dba8af"   # Uniswap V4: Universal Router
+        label: "Uniswap V4 Universal Router"
+        signals: *infra_noise
+        # 184 из 184 транзакций за час — селектор 0x3593564c, это keccak("execute(bytes,bytes[],uint256)"),
+        # входная точка Universal Router. Проверено keccak'ом по живым данным, а не по памяти.
+        note: "роутер: каждая транзакция — чужой свап, проведённый через execute"
+      - address: "0x7a250d5630b4cf539739df2c5dacb4c659f2488d"   # Uniswap V2: Router 2
+        label: "Uniswap V2 Router"
+        signals: *infra_noise
+        # Проверено вызовами на сети 2026-09-12: factory() → 0x5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f,
+        # WETH() → 0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2 (тот же WETH, что выше в списке). Трафик за час —
+        # селекторы свапов: 0x7ff36ab5 = swapExactETHForTokens(...), 0x38ed1739 = swapExactTokensForTokens(...).
+        note: "свап-роутер: единственный контракт этого класса, который доходил до алерта после честного делителя"
+      # Посредники для watchlist_cluster, которые сами эмитят Transfer, поэтому правило «вызов маркетплейса — не
+      # проект» их не ловит. Двое наших, положивших ETH в Blur Pool под ставки или открывших LP-позиции в разных
+      # пулах, в один проект не заходили. Имена подтверждены вызовом name() на сети 2026-09-13.
+      - address: "0x0000000000A39bb272e79075ade125fd351887Ac"   # Blur Pool
+        label: "Blur Pool"
+        signals: [watchlist_cluster]
+        note: "обёртка ETH под ставки на Blur: как WETH, только у маркетплейса"
+      - address: "0xC36442b4a4522E871399CD717aBDD847Ab11FE88"   # Uniswap V3 Positions NFT-V1
+        label: "Uniswap V3 Positions"
+        # mint_erc721 и contract_activity — с 2026-12-22, как на robinhood и arc: за 12 дней отсюда пришло 13 «минтов»
+        # (8 от V3, 5 от v4), и все они — добавление ликвидности.
+        signals: &eth_lp_positions [contract_activity, mint_erc721, watchlist_cluster]
+        note: "каждая LP-позиция — NFT этого контракта, какой бы пул ни был"
+      - address: "0xbD216513d74C8cf14cf4747E6AaA6420FF64ee9e"   # Uniswap v4 Positions NFT
+        label: "Uniswap v4 Positions"
+        signals: *eth_lp_positions
+        note: "то же для Uniswap v4"
+
+  robinhood:
+    chain_id: 4663              # Arbitrum Orbit; проверяется через eth_chainId на старте
+    name: Robinhood Chain
+    block_time_sec: 0.1
+    poll_interval_sec: 10
+    confirmations: 20           # 2 секунды
+    default_ingest: [logs]
+    getlogs_max_blocks: 500     # ~600 логов/с в торговые часы: 500 блоков ≈ 35k логов на ответ
+    # В realtime-режиме max_lag_blocks — это ещё и допустимая задержка: 600 блоков ≈ минута отставания,
+    # дальше монитор прыгает к голове вместо догонки.
+    max_lag_blocks: 600
+    realtime_only: true
+    catchup_chunk_blocks: 500
+    events_ttl_hours: 2         # ~50M логов/сутки: 48 ч raw events здесь не помещаются, агрегатам хватает минут
+    explorer:
+      # Blockscout; оба вида ссылок проверены запросом 2026-09-03, отвечают 200 без редиректа.
+      tx: "https://robinhoodchain.blockscout.com/tx/{}"
+      address: "https://robinhoodchain.blockscout.com/address/{}"
+    etherscan_chain_id: null    # Etherscan V2 сеть не поддерживает → обогащение verified/возраст отключено
+    # OpenSea Robinhood Chain поддерживает, идентификатор совпадает со слагом (проверено на Hashcats:
+    # /chain/robinhood/contract/0xca75df55… → коллекция hash-cats, floor и картинка отдаются).
+    opensea_chain: robinhood
+    # Проверено 2026-09-13: /token-pairs/v1/robinhood/<EMBERCAT> → пара EMBERCAT/WETH, chainId "robinhood".
+    dexscreener_chain: robinhood
+    weth: null                  # TODO: адрес WETH на Robinhood Chain неизвестен; S3 на сети выключен, пока нет фабрик
+    # Обёртка нативной монеты — только для оплаты в S14 («куплено 1 шт по 0.33 ETH»). Поле weth не трогаем: оно
+    # включает детекторы пулов. Адрес — тот же WETH из ignore ниже, name()/symbol()/decimals() проверены 2026-09-12.
+    eth_wrappers:
+      - "0x0bd7d308f8e1639fab988df18a8011f41eacad73"
+    # Инфраструктура сети: адреса и имена подтверждены вызовом name()/symbol()/decimals() 2026-09-12.
+    # Глушится пара «адрес + сигнал»: остановка контракта или флеш-займ по этим адресам по-прежнему дойдёт.
+    ignore:
+      - address: "0x0bd7d308f8e1639fab988df18a8011f41eacad73"   # WETH (dec 18); обёртка нативной монеты,
+        label: "WETH"
+        signals: &rh_noise [contract_activity, mint_erc20, mint_erc721, approval_spike, fresh_wallet_cluster,
+                            watchlist_cluster]
+        note: "оборачивание монеты выглядит как минт: 120 минтеров за бакет — это норма, а не событие"
+      - address: "0x5fc5360d0400a0fd4f2af552add042d716f1d168"   # Global Dollar USDG (dec 6); расчётный стейбл
+        label: "USDG"
+        signals: *rh_noise
+      - address: "0xfea85a3e78b4d78eb046ff2b63be01838ade0404"   # Uniswap V2 LP-токен (UNI-V2)
+        label: "Uniswap V2 LP"
+        signals: [contract_activity, mint_erc20]
+        note: "минт LP-токена — это добавление ликвидности, механика пула"
+      - address: "0x58daec3116aae6d93017baaea7749052e8a04fa7"   # Uniswap v4 Positions NFT (UNI-V4-POSM)
+        label: "Uniswap v4 Positions"
+        # watchlist_cluster — с 2026-09-13: двое наших, добавивших ликвидность в разные пулы, не зашли в один проект.
+        signals: &lp_positions [contract_activity, mint_erc721, watchlist_cluster]
+        note: "каждая LP-позиция v4 — это NFT: 80 минтеров значит 80 человек добавили ликвидность"
+      # Остальные менеджеры LP-позиций сети — с тем же набором сигналов, что у v4.
+      # Повод — алерт contract_activity по V3 Positions: всплеск дала серия запусков токенов «<Страна> GDP» (117 за
+      # 15 минут, бот 0x9c646095…7e03 через лаунчпад 0xdbe6911d…64b6; в каждой транзакции новый V3-пул против USDG
+      # и позиция у лаунчпада). Такие серии не трекаем, как и new_pool. Проверено на сети 2026-09-13: name()/symbol(),
+      # factory() и WETH9() отвечают, пулы из транзакций минта позиций созданы фабрикой менеджера.
+      - address: "0x73991a25c818bf1f1128deaab1492d45638de0d3"   # Uniswap V3 Positions NFT-V1 (UNI-V3-POS)
+        label: "Uniswap V3 Positions"
+        signals: *lp_positions
+        note: "factory() 0x1f7d7550…2efa: feeAmountTickSpacing(3000) = 60, getPool сходится с пулами из транзакций"
+      - address: "0x07f44c47743a2f36414a82b9f558ecfcf0eedcef"   # up Position NFT (UP-POS)
+        label: "up Positions"
+        signals: *lp_positions
+        note: "менеджер позиций другого DEX: factory() 0x1ac9db4a…b7f3, у пулов минта позиций та же фабрика"
+    baseline:
+      # Было hour_of_week: активность привязана к биржевым часам. Но при min_weeks: 3 это означает три недели
+      # полной слепоты на новой сети, а сеть запущена недавно и столько истории не накопить. rolling требует
+      # min_buckets: 12, то есть час наблюдений. Цена — алерты на открытии рынка; вернуть hour_of_week стоит,
+      # когда накопится три недели бакетов.
+      mode: rolling
+      weeks: 3
+    factories: []               # S3 не запускается, пока список пуст
+    assets:                     # нужны, чтобы identical_deposits считал сумму в долларах
+      - symbol: USDG
+        # name()/symbol()/decimals() проверены на сети 2026-09-12: «Global Dollar», USDG, 6 знаков.
+        # stable: true — допущение по названию (долларовый стейбл); если отвяжется, сумма будет завышена.
+        address: "0x5fc5360d0400a0fd4f2af552add042d716f1d168"
+        decimals: 6
+        stable: true
+
+  # Circle Arc, публичный mainnet с 16.09.2026.
+  # Факты проверены 2026-09-18 по docs.arc.io и
+  # запросами к rpc.mainnet.arc.io. RPC своей сети пользователь задаёт в .env: ARC_RPC_HTTP и слаг arc в CHAINS.
+  arc:
+    chain_id: 5042              # docs.arc.io/arc/references/connect-to-arc; eth_chainId вернул 0x13b2
+    name: Arc
+    block_time_sec: 0.5         # измерено: 0.507 с по 2000 блокам
+    poll_interval_sec: 10
+    confirmations: 4            # 2 с; финальность у Malachite BFT детерминированная, это запас на подмену головы
+    default_ingest: [logs]      # block-путь на блоке 0.5 с — это ~172k запросов getBlock в сутки
+    # Логов ~50 на блок (5054 за 100 блоков): 200 блоков ≈ 10k логов на ответ. Endpoint Circle отдал 400 блоков и
+    # отказал на 500 («query exceeds max results 2000») — пул сам сужает диапазон на такой отказ.
+    getlogs_max_blocks: 200
+    max_lag_blocks: 120         # ≈ минута отставания, дальше прыжок к голове
+    realtime_only: true
+    catchup_chunk_blocks: 200
+    events_ttl_hours: 6         # ~8.6M логов в сутки; окна всех включённых сигналов — час, запаса в 6 ч хватает
+    explorer:
+      # Оба вида ссылок проверены запросом 2026-09-18: отвечают 200 без редиректа.
+      tx: "https://explorer.arc.io/tx/{}"
+      address: "https://explorer.arc.io/address/{}"
+    etherscan_chain_id: 5042     # Etherscan V2 chainlist: «Arc Mainnet»; флаги verified/возраст — при своём ключе
+    opensea_chain: arc           # GET /api/v2/chains: {"chain": "arc", "name": "Arc Chain"}; коллекции сети отдаются
+    dexscreener_chain: arc       # /token-pairs/v1/arc/<USDC> вернул 30 пар
+    # Газ и оплата в сети — USDC, поэтому цены в сообщениях подписываются им, а не ETH.
+    native_symbol: USDC
+    weth: null                   # обёртки нет: Circle — «There is no wrapped USDC address on Arc»
+    eth_wrappers: []
+    baseline:
+      # Сеть запущена 16.09.2026: hour_of_week при min_weeks 3 означал бы три недели полной слепоты.
+      mode: rolling
+      weeks: 3
+    factories: []                # S3 выключен, фабрики v2/v3 сети не проверялись
+    assets:                      # нужны, чтобы identical_deposits считал сумму депозита в долларах
+      - symbol: USDC
+        # Нативная монета: её переводы (включая внутренние) логируются как Transfer этим системным адресом —
+        # у четырёх проверенных логов сумма совпала с tx.value. name()/symbol()/decimals() ревертят, знаков 18.
+        address: "0xfffffffffffffffffffffffffffffffffffffffe"
+        decimals: 18
+        stable: true
+      - symbol: USDC
+        # ERC-20 интерфейс той же монеты: name()/symbol() «USDC», decimals() 6 — проверено на сети.
+        address: "0x3600000000000000000000000000000000000000"
+        decimals: 6
+        stable: true
+    # Инфраструктура сети. EURC (0xbef5f6d5…21c1, name/symbol «EURC», decimals 6 — проверено) в assets не внесён:
+    # это евро, а не доллар, а фида EUR/USD в сети нет — сумма в нём останется «не оценена», но не переоценена.
+    ignore:
+      - address: "0xfffffffffffffffffffffffffffffffffffffffe"
+        label: "USDC (нативный)"
+        signals: &arc_noise [contract_activity, mint_erc20, mint_erc721, approval_spike, fresh_wallet_cluster,
+                             watchlist_cluster]
+        note: "перевод нативной монеты — лог этого адреса: 539 логов за 40 блоков, это работа сети, а не событие"
+      - address: "0x3600000000000000000000000000000000000000"
+        label: "USDC"
+        signals: *arc_noise
+      - address: "0xbef5f6d51cb62b58e6a8f77868681825c6fe21c1"
+        label: "EURC"
+        signals: *arc_noise
+      # Менеджеры LP-позиций: каждая позиция — NFT, поэтому их минты это заливка ликвидности (то же решение, что
+      # на robinhood 2026-09-13). Проверены рецептом оттуда же — отвечают poolManager()/factory().
+      - address: "0x6049c9a0e26405c0985f9e3685c87d0ae917f82b"
+        label: "Uniswap v4 Positions"
+        signals: &arc_lp_positions [contract_activity, mint_erc721, watchlist_cluster]
+        note: "name() «Uniswap v4 Positions NFT», poolManager() 0x8366a39c…0951 — он же эмитит свопы v4 в логах"
+      - address: "0x39654a85a4c05127f5fd6ed22caec077a0fb1377"
+        label: "Uniswap V3 Positions"
+        signals: *arc_lp_positions
+        note: "name() «Uniswap V3 Positions NFT-V1», factory() 0xf0db7b58…3918"
+
+  # Ink — L2 от Kraken на OP Stack.
+  # Факты проверены 2026-12-23 запросами к самой сети через
+  # четыре публичных узла. RPC задаётся в .env: INK_RPC_HTTP и слаг ink в CHAINS.
+  ink:
+    chain_id: 57073             # docs.inkonchain.com; eth_chainId вернул 0xdef1 на всех четырёх узлах
+    name: Ink
+    block_time_sec: 1           # измерено: ровно 1.0000 с по 100 000 блокам
+    poll_interval_sec: 10
+    confirmations: 5            # 5 с: узлы за балансировщиком расходятся на блок-два
+    # block нужен инскрипциям (текст лежит в calldata) и identical_deposits (платежи в нативном ETH — это сами
+    # транзакции, логов у них нет). Цена — запрос на каждый блок: ~104 тыс. в сутки. Публичные узлы Ink это держат, а на
+    # бесплатном ключе Alchemy вышло бы ~73 млн CU в месяц при лимите 30 млн. Первым в INK_RPC_HTTP — rpc-qnd: он сжимает
+    # ответы, ~1.1 ГБ в сутки против 7 у rpc-gel. INK_INGEST=logs снизит расход до ~17 тыс. запросов, но выключит оба
+    # правила, как на robinhood и arc.
+    default_ingest: [block, logs]
+    getlogs_max_blocks: 1000    # rpc-gel: «block range greater than 1000 max»; rpc-qnd отдал и 10 000
+    # Пять минут отставания — один бакет: столько догоняем, дальше прыжок к голове. Полный блок приходит за
+    # 30–60 мс, поэтому 300 блоков — это секунд двадцать.
+    max_lag_blocks: 300
+    realtime_only: true
+    catchup_chunk_blocks: 60    # пачка пишется целиком или никак, а каждый её блок — отдельный запрос
+    events_ttl_hours: 4         # ~45 транзакций и ~13 логов Transfer на блок — 5 млн строк в сутки; окна сигналов — час
+    explorer:
+      # Blockscout, адрес из документации сети. Скриптам он отвечает страницей проверки Cloudflare, поэтому ссылки
+      # запросом не проверены; вид /tx/ и /address/ у Blockscout один на всех сетях.
+      tx: "https://explorer.inkonchain.com/tx/{}"
+      address: "https://explorer.inkonchain.com/address/{}"
+    etherscan_chain_id: null    # в /v2/chainlist Etherscan сети нет (55 сетей, 2026-12-23)
+    opensea_chain: ink          # GET /api/v2/chains: {"chain": "ink", "name": "Ink"}; коллекции и /stats отдаются
+    dexscreener_chain: ink      # /token-pairs/v1/ink/<WETH> вернул 30 пар
+    weth: "0x4200000000000000000000000000000000000006"   # предустановленный контракт OP Stack; name() «Wrapped Ether»
+    baseline:
+      mode: rolling
+    factories: []               # new_pool выключен, фабрики не заводились
+    # S9: Tydro — белая метка Aave v3. getMarketId() «Aave V3 Ink Whitelabel Market», getPool() провайдера адресов
+    # возвращает этот же адрес. За 7 суток 32 ликвидации, пятиминутка с тремя и больше — одна.
+    aave_pools:
+      - "0x2816cf15F6d2A220E789aA011D5EE4eB6c47FEbA"
+    protocols:
+      - name: Tydro Pool
+        address: "0x2816cf15F6d2A220E789aA011D5EE4eB6c47FEbA"
+    # symbol(), decimals() и выпуск проверены на сети 2026-12-23. GHO, crvUSD и frxUSD не внесены: выпуск здесь от
+    # одной монеты до 204 тыс.
+    assets:
+      - symbol: WETH
+        address: "0x4200000000000000000000000000000000000006"
+        decimals: 18
+        feed: "0xcc2cbEC935A472b01C9D791c22056C2d6e7e86ef"      # Chainlink «ETH / USD», по нему же считает оракул Tydro
+      - symbol: kBTC
+        address: "0x73E0C0d45E048D25Fc26Fa3159b0aA04BfA4Db98"   # Kraken Wrapped Bitcoin; выпуск 1 423
+        decimals: 8
+        feed: "0xcD4d9B45BEE25e429ED010dFA8397e221F2d7fce"      # Chainlink «BTC / USD», источник тот же
+      - symbol: USDT0
+        address: "0x0200C29006150606B650577BBE7B6248F58470c1"   # на сети пишется «USD₮0»; выпуск 67 млн
+        decimals: 6
+        stable: true
+      - symbol: USDC
+        address: "0x2D270e6886d130D724215A266106e6832161EAEd"   # выпуск 46 млн
+        decimals: 6
+        stable: true
+      - symbol: USDG
+        address: "0xe343167631d89B6Ffc58B88d6b7fB0228795491D"   # тот же адрес, что на eth; выпуск 41 млн
+        decimals: 6
+        stable: true
+      - symbol: USDe
+        address: "0x5d3a1Ff2b6BAb83b63cd9AD0787074081a52ef34"   # Ethena; выпуск 563 млн
+        decimals: 18
+        stable: true
+      - symbol: USDC.e
+        address: "0xF1815bd50389c46847f0Bda824eC8da914045D14"   # «Bridged USDC (Stargate)»; выпуск 179 тыс.
+        decimals: 6
+        stable: true
+    ignore:
+      - address: "0x4200000000000000000000000000000000000006"
+        label: "WETH"
+        signals: &ink_noise [contract_activity, mint_erc20, mint_erc721, approval_spike, fresh_wallet_cluster,
+                             watchlist_cluster]
+        note: "обёртка ETH и расчётные монеты сети: их поток задан рынком"
+      - address: "0x73E0C0d45E048D25Fc26Fa3159b0aA04BfA4Db98"
+        label: "kBTC"
+        signals: *ink_noise
+      - address: "0x0200C29006150606B650577BBE7B6248F58470c1"
+        label: "USDT0"
+        signals: *ink_noise
+      - address: "0x2D270e6886d130D724215A266106e6832161EAEd"
+        label: "USDC"
+        signals: *ink_noise
+      - address: "0xe343167631d89B6Ffc58B88d6b7fB0228795491D"
+        label: "USDG"
+        signals: *ink_noise
+      - address: "0x5d3a1Ff2b6BAb83b63cd9AD0787074081a52ef34"
+        label: "USDe"
+        signals: *ink_noise
+      - address: "0xF1815bd50389c46847f0Bda824eC8da914045D14"
+        label: "USDC.e"
+        signals: *ink_noise
+      # Менеджеры LP-позиций: каждая позиция — NFT, их минт — заливка ликвидности (то же решение, что на eth, robinhood
+      # и arc). Найдены по истории: среди 445 NFT-контрактов за 48 ч эти четверо минтили без перерыва, имена и фабрики
+      # подтверждены вызовами 2026-12-23.
+      - address: "0x1b35d13a2E2528f192637F14B05f0Dc0e7dEB566"
+        label: "Uniswap v4 Positions"
+        signals: &ink_lp_positions [contract_activity, mint_erc721, watchlist_cluster]
+        note: "name() «Uniswap v4 Positions NFT», poolManager() 0x360e68fa…fb32"
+      - address: "0xC0836E5B058BBE22ae2266e1AC488A1A0fD8DCE8"
+        label: "Uniswap V3 Positions"
+        signals: *ink_lp_positions
+        note: "name() «Uniswap V3 Positions NFT-V1», factory() 0x640887a9…3424"
+      - address: "0x2fb62913fe4ee086e8f21949c5deeb088752dc78"
+        label: "Calamari Positions"
+        signals: *ink_lp_positions
+        note: "форк Uniswap v4 с тем же именем NFT, но poolManager() 0x6e4723a6…9560 — это Calamari"
+      - address: "0x4857db576ee0e45f10525ec59527bfd10beec60b"
+        label: "Slipstream Positions"
+        signals: *ink_lp_positions
+        note: "name() «Slipstream V3 Deposit», symbol() AERO-CL, factory() 0x7660bf2a…58cf"

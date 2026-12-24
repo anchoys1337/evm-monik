@@ -1,0 +1,25 @@
+[project]
+name = "evm-monitor"
+version = "0.1.0"
+description = "Realtime anomaly monitor for EVM chains with Telegram/Discord alerts"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.9",
+    "aiosqlite>=0.22.1",
+    "pydantic>=2",
+    "pydantic-settings>=2",
+    "pyyaml>=6.0.3",
+    "web3>=7",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["error::RuntimeWarning"]

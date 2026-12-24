@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EVM monitor</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+
+<header>
+  <h1>EVM monitor</h1>
+  <nav id="tabs">
+    <button data-tab="feed" class="active">Лента</button>
+    <button data-tab="noisy">Шумные</button>
+    <button data-tab="mutes">Заглушено</button>
+    <button data-tab="repeats">Повторы</button>
+    <button data-tab="drops">Отброшено</button>
+    <button data-tab="logs">Лог</button>
+    <button data-tab="state">Состояние</button>
+  </nav>
+  <div id="status"><span class="dot dead"></span><span>загрузка…</span></div>
+</header>
+
+<main>
+
+  <section class="tab active" id="tab-feed">
+    <div class="toolbar">
+      <select id="feed-chain"><option value="">все сети</option></select>
+      <select id="feed-signal"><option value="">все сигналы</option></select>
+      <input type="text" id="feed-contract" placeholder="контракт 0x…" spellcheck="false" autocomplete="off">
+      <input type="search" id="feed-q" placeholder="поиск: заголовок, метка, адрес" autocomplete="off">
+      <span class="grow"></span>
+      <span class="muted" id="feed-count"></span>
+    </div>
+    <div class="rows-head feed-cols"><span>время</span><span>сеть</span><span>заголовок</span><span>контракт</span><span>доставка</span></div>
+    <div id="feed-body" class="rows"></div>
+    <div class="more"><button class="ghost" id="feed-more" hidden>Показать ещё</button></div>
+  </section>
+
+  <section class="tab" id="tab-noisy">
+    <div class="toolbar">
+      <select id="noisy-hours">
+        <option value="1">за час</option>
+        <option value="6">за 6 ч</option>
+        <option value="24" selected>за сутки</option>
+        <option value="72">за 3 дня</option>
+        <option value="168">за неделю</option>
+      </select>
+      <span class="grow"></span>
+      <span class="muted">повтор — ещё одно сообщение того же сигнала по тому же контракту за период</span>
+    </div>
+    <div class="rows-head noisy-cols"><span>контракт</span><span>сеть</span><span class="num">сообщ.</span><span class="num">повт.</span><span>сигналы</span><span>последнее</span><span>статус</span></div>
+    <div id="noisy-body" class="rows"></div>
+  </section>
+
+  <section class="tab" id="tab-mutes">
+    <div class="panel">
+      <h2>Заглушить по адресу</h2>
+      <div id="manual-mute"></div>
+    </div>
+    <div class="panel">
+      <h2 id="mutes-active-title">Действуют</h2>
+      <div id="mutes-active" class="rows"></div>
+    </div>
+    <div class="panel">
+      <h2>История за 7 дней</h2>
+      <div id="mutes-history" class="rows"></div>
+    </div>
+    <div class="panel">
+      <h2>Правила config.yaml</h2>
+      <div class="hint">Файл страница не правит. Выключенное правило хранится в базе и действует до «Включить обратно».</div>
+      <div id="rules-body" class="rows"></div>
+    </div>
+    <div class="panel" id="stale-panel" hidden>
+      <h2>Устаревшие выключения</h2>
+      <div class="hint">Правила с этими адресами больше нет в config.yaml: выключение ни на что не влияет.</div>
+      <div id="stale-body" class="rows"></div>
+    </div>
+  </section>
+
+  <section class="tab" id="tab-repeats">
+    <div class="toolbar">
+      <span class="muted">Интервал — не чаще одного сообщения на (сеть, контракт, сигнал). Порядок: со страницы → config.yaml → по умолчанию. 0 — без интервала.</span>
+    </div>
+    <div class="rows-head repeat-cols"><span>сигнал</span><span class="num">сообщ. 24 ч</span><span class="num">повт. 24 ч</span><span>интервал</span><span>минут</span><span></span><span>оценка</span></div>
+    <div id="repeats-body" class="rows"></div>
+  </section>
+
+  <section class="tab" id="tab-drops">
+    <div class="toolbar">
+      <select id="drops-hours">
+        <option value="1">за час</option>
+        <option value="6">за 6 ч</option>
+        <option value="24" selected>за сутки</option>
+        <option value="72">за 3 дня</option>
+        <option value="168">за неделю</option>
+      </select>
+      <select id="drops-reason"><option value="">все причины</option></select>
+      <select id="drops-chain"><option value="">все сети</option></select>
+      <span class="grow"></span>
+      <span class="muted" id="drops-totals"></span>
+    </div>
+    <div class="rows-head drop-cols"><span>контракт</span><span>сеть</span><span>сигнал</span><span>причина</span><span class="num">раз</span><span>последнее</span><span>деталь</span></div>
+    <div id="drops-body" class="rows"></div>
+    <div class="hint pad" id="drops-foot"></div>
+  </section>
+
+  <section class="tab" id="tab-logs">
+    <div class="toolbar">
+      <select id="logs-level">
+        <option value="">все уровни</option>
+        <option value="INFO">INFO и выше</option>
+        <option value="WARNING">WARNING и выше</option>
+        <option value="ERROR">ERROR</option>
+      </select>
+      <label class="check"><input type="checkbox" id="logs-follow" checked> следить</label>
+      <button class="ghost" id="logs-clear">Очистить экран</button>
+      <span class="grow"></span>
+      <span class="muted" id="logs-count"></span>
+    </div>
+    <div id="logs-body" class="logs"></div>
+  </section>
+
+  <section class="tab" id="tab-state">
+    <div id="state-body"></div>
+  </section>
+
+</main>
+
+<aside id="card" hidden>
+  <div class="card-head">
+    <div class="card-titles">
+      <div class="card-label" id="card-label"></div>
+      <div class="card-sub" id="card-sub"></div>
+    </div>
+    <button class="ghost close" id="card-close" title="закрыть (Esc)">×</button>
+  </div>
+  <div id="card-body"></div>
+</aside>
+
+<div id="toast" hidden></div>
+
+<script src="/app.js"></script>
+</body>
+</html>
